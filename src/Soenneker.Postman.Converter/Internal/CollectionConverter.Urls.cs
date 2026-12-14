@@ -185,7 +185,7 @@ internal sealed partial class CollectionConverter
 
     private static void AddWireParameter(JsonArray parameters, JsonObject parameter, bool repeated)
     {
-        JsonObject? existing = parameters.OfType<JsonObject>().FirstOrDefault(item => ParameterKey(item) == ParameterKey(parameter));
+        JsonObject? existing = FindParameter(parameters, parameter);
         if (existing == null)
         {
             parameters.Add((JsonNode?)parameter);

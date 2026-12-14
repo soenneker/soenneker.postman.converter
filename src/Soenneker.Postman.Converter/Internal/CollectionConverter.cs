@@ -18,6 +18,7 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
     private readonly JsonObject _schemes = new();
     private readonly JsonArray _tags = [];
     private readonly JsonArray _warnings = [];
+    private readonly HashSet<string> _warningMessages = new(StringComparer.Ordinal);
     private readonly JsonArray _unmappedRequests = [];
     private readonly HashSet<string> _operationIds = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _canonicalPaths = new(StringComparer.Ordinal);
@@ -170,7 +171,7 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
         var parameters = (JsonArray)target["parameters"]!;
         foreach (JsonObject incoming in ((JsonArray)source["parameters"]!).OfType<JsonObject>())
         {
-            JsonObject? existing = parameters.OfType<JsonObject>().FirstOrDefault(p => ParameterKey(p) == ParameterKey(incoming));
+            JsonObject? existing = FindParameter(parameters, incoming);
             if (existing == null)
                 parameters.Add(incoming.DeepClone());
             else
@@ -214,7 +215,7 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
         string contextual = operation == null ? message : $"{Text(operation["summary"])}: {message}";
         if (options.FailOnWarnings)
             throw new InvalidOperationException(contextual);
-        if (!_warnings.Any(node => Text(node) == contextual))
+        if (_warningMessages.Add(contextual))
             _warnings.Add((JsonNode?)contextual);
         if (operation != null)
         {
@@ -261,8 +262,18 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
         if (!string.IsNullOrEmpty(incoming) && existing != incoming)
             target["description"] = string.IsNullOrEmpty(existing) ? incoming : existing + "\n\n" + incoming;
     }
-    private static string ParameterKey(JsonObject parameter) => Text(parameter["in"]) + ":" +
-        (Text(parameter["in"]) == "header" ? Text(parameter["name"])?.ToUpperInvariant() : Text(parameter["name"]));
+    private static JsonObject? FindParameter(JsonArray parameters, JsonObject incoming)
+    {
+        string? location = Text(incoming["in"]);
+        string? name = Text(incoming["name"]);
+        StringComparison comparison = location == "header" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (JsonNode? node in parameters)
+            if (node is JsonObject candidate && Text(candidate["in"]) == location &&
+                string.Equals(name, Text(candidate["name"]), comparison))
+                return candidate;
+        return null;
+    }
+
     private static Dictionary<string, Variable> ReadVariables(JsonNode? node)
     {
         var result = new Dictionary<string, Variable>(StringComparer.Ordinal);

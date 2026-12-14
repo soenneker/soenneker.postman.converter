@@ -156,7 +156,10 @@ internal sealed partial class CollectionConverter
                 if (Text(existing["type"]) == "array")
                     existing["items"] = MergeSchema((JsonObject)existing["items"]!, schema);
                 else
+                {
+                    properties[key] = null;
                     properties[key] = new JsonObject { ["type"] = "array", ["items"] = MergeSchema(existing, schema) };
+                }
                 if (!file)
                 {
                     if (example[key] is not JsonArray repeated)
@@ -292,33 +295,36 @@ internal sealed partial class CollectionConverter
                 items = items == null ? InferSchema(value, unresolvedMarker) : MergeSchema(items, InferSchema(value, unresolvedMarker));
             return new JsonObject { ["type"] = "array", ["items"] = items ?? new JsonObject() };
         }
-        string type = node.GetValueKind() switch
+        if (node.GetValueKind() == JsonValueKind.Number)
         {
-            JsonValueKind.True or JsonValueKind.False => "boolean",
-            JsonValueKind.Number => System.Numerics.BigInteger.TryParse(node.ToJsonString(), System.Globalization.NumberStyles.Integer,
-                System.Globalization.CultureInfo.InvariantCulture, out _) ? "integer" : "number",
-            _ => "string"
-        };
-        var result = new JsonObject { ["type"] = type };
-        if (type == "integer" && System.Numerics.BigInteger.TryParse(node.ToJsonString(), out var integer) &&
-            integer >= long.MinValue && integer <= long.MaxValue)
-            result["format"] = "int64";
-        return result;
+            if (node.AsValue().TryGetValue<long>(out _))
+                return new JsonObject { ["type"] = "integer", ["format"] = "int64" };
+            // JSON numbers are already validated. A decimal point or exponent distinguishes a number from an integer.
+            string raw = node.AsValue().TryGetValue(out JsonElement element) ? element.GetRawText() : node.ToJsonString();
+            if (raw.AsSpan().IndexOfAny('.', 'e', 'E') >= 0)
+                return new JsonObject { ["type"] = "number" };
+            var integer = new JsonObject { ["type"] = "integer" };
+            if (long.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture, out _))
+                integer["format"] = "int64";
+            return integer;
+        }
+        return new JsonObject { ["type"] = node.GetValueKind() is JsonValueKind.True or JsonValueKind.False ? "boolean" : "string" };
     }
 
+    // The left side is the owned accumulator. Only copy incoming nodes that need a new parent.
     private static JsonObject MergeSchema(JsonObject left, JsonObject right)
     {
         if (JsonNode.DeepEquals(left, right))
-            return (JsonObject)left.DeepClone();
+            return left;
         if (left.ContainsKey("x-postman-unresolved-value") || left.ContainsKey("x-postman-invalid-json"))
-            return (JsonObject)left.DeepClone();
+            return left;
         if (right.ContainsKey("x-postman-unresolved-value") || right.ContainsKey("x-postman-invalid-json"))
             return (JsonObject)right.DeepClone();
         bool leftNull = left.Count == 1 && left.ContainsKey("x-postman-observed-null");
         bool rightNull = right.Count == 1 && right.ContainsKey("x-postman-observed-null");
         if (leftNull || rightNull)
         {
-            var nullable = (JsonObject)(leftNull ? right : left).DeepClone();
+            JsonObject nullable = leftNull ? (JsonObject)right.DeepClone() : left;
             if (nullable["type"] != null)
                 nullable["nullable"] = true;
             else if (nullable["anyOf"] is JsonArray alternatives)
@@ -328,11 +334,11 @@ internal sealed partial class CollectionConverter
         }
         // An unconstrained sample (such as an empty array) contributes no type information.
         if (left.Count == 0) return (JsonObject)right.DeepClone();
-        if (right.Count == 0) return (JsonObject)left.DeepClone();
+        if (right.Count == 0) return left;
         string? type = Text(left["type"]);
         if (type != null && type == Text(right["type"]))
         {
-            var merged = (JsonObject)left.DeepClone();
+            JsonObject merged = left;
             if (type == "integer" && Text(left["format"]) != Text(right["format"]))
                 merged.Remove("format"); // An observed arbitrary-precision integer must not be narrowed to Int64.
             if (Text(right["nullable"])?.Equals("true", StringComparison.OrdinalIgnoreCase) == true)
@@ -353,7 +359,11 @@ internal sealed partial class CollectionConverter
         {
             JsonObject? sameType = choices.OfType<JsonObject>().FirstOrDefault(choice => Text(choice["type"]) != null && Text(choice["type"]) == Text(alternative["type"]));
             if (sameType != null)
-                choices[choices.IndexOf(sameType)] = MergeSchema(sameType, alternative);
+            {
+                JsonObject merged = MergeSchema(sameType, alternative);
+                if (!ReferenceEquals(merged, sameType))
+                    choices[choices.IndexOf(sameType)] = merged;
+            }
             else if (!choices.Any(choice => JsonNode.DeepEquals(choice, alternative)))
                 choices.Add(alternative.DeepClone());
         }
