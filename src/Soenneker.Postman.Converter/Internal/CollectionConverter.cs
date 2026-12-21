@@ -61,11 +61,15 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
             if (node is not JsonObject item)
                 throw new InvalidOperationException("Postman items must be objects.");
             string name = Text(item["name"]) ?? "Request";
-            var scopedVariables = new Dictionary<string, Variable>(variables, StringComparer.Ordinal);
-            foreach (var pair in ReadVariables(item["variable"]))
-                scopedVariables[pair.Key] = pair.Value;
+            Dictionary<string, Variable> scopedVariables = variables;
+            if (item["variable"] is JsonArray { Count: > 0 } localVariables)
+            {
+                scopedVariables = new Dictionary<string, Variable>(variables, StringComparer.Ordinal);
+                ReadVariables(localVariables, scopedVariables);
+            }
             JsonObject? auth = EffectiveAuth(item["auth"], inheritedAuth);
-            WarnScripts(item, string.Join(" / ", folders.Append(name)));
+            if (item["event"] is JsonArray { Count: > 0 } || item["protocolProfileBehavior"] is JsonObject { Count: > 0 })
+                WarnScripts(item, folders.Count == 0 ? name : string.Join(" / ", folders.Append(name)));
             if (item["item"] is JsonArray children)
             {
                 Visit(children, scopedVariables, auth, [.. folders, name], Description(item["description"]));
@@ -102,7 +106,7 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
             {
                 ["reason"] = "missing-url",
                 ["item"] = item.DeepClone(),
-                ["folders"] = new JsonArray(folders.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray()),
+                ["folders"] = FolderArray(folders),
                 ["effectiveAuth"] = auth?.DeepClone(),
                 ["x-postman-warnings"] = operation["x-postman-warnings"]?.DeepClone()
             });
@@ -112,15 +116,18 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
         operation["operationId"] = UniqueIdentifier(name);
         string path = url.Path;
         // OpenAPI forbids paths that differ only in template names. Keep the first spelling and remap parameters.
-        string shape = Templates.Replace(path, "{}");
+        string shape = path.Contains('{') ? Templates.Replace(path, "{}") : path;
         _canonicalPaths.TryGetValue(shape, out string? canonicalPath);
-        Dictionary<string, string> parameterNames = new(StringComparer.Ordinal);
+        Dictionary<string, string>? parameterNames = null;
         if (canonicalPath != null && canonicalPath != path)
         {
-            string[] canonicalNames = Templates.Matches(canonicalPath).Select(match => match.Groups[1].Value).ToArray();
-            string[] originalNames = Templates.Matches(path).Select(match => match.Groups[1].Value).ToArray();
-            for (int i = 0; i < originalNames.Length; i++)
-                parameterNames[canonicalNames[i]] = originalNames[i];
+            parameterNames = new Dictionary<string, string>(StringComparer.Ordinal);
+            Match canonical = Templates.Match(canonicalPath);
+            for (Match original = Templates.Match(path); original.Success; original = original.NextMatch())
+            {
+                parameterNames[canonical.Groups[1].Value] = original.Groups[1].Value;
+                canonical = canonical.NextMatch();
+            }
             path = canonicalPath;
             Warn(operation, "Equivalent path templates were combined; original variable names remain in x-postman-variants.");
         }
@@ -144,10 +151,13 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
             operation["tags"] = new JsonArray(JsonValue.Create(tag));
         }
         // Preserve the original requests and saved responses, including correlations a merged OpenAPI operation cannot express.
+        // This collection tree is private to Convert. Transfer the request and examples after their last read.
+        item.Remove("request");
+        item.Remove("response", out JsonNode? examples);
         var source = new JsonObject
         {
-            ["name"] = name, ["id"] = item["id"]?.DeepClone(), ["request"] = request.DeepClone(),
-            ["response"] = item["response"]?.DeepClone(), ["folders"] = new JsonArray(folders.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray())
+            ["name"] = name, ["id"] = item["id"]?.DeepClone(), ["request"] = request,
+            ["response"] = examples, ["folders"] = FolderArray(folders)
         };
         if (auth != null)
             source["effectiveAuth"] = auth.DeepClone();
@@ -163,6 +173,14 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
             pathItem[method] = operation;
         if (_paths[path] == null)
             _paths[path] = pathItem;
+    }
+
+    private static JsonArray FolderArray(List<string> folders)
+    {
+        var result = new JsonArray();
+        foreach (string folder in folders)
+            result.Add((JsonNode?)folder);
+        return result;
     }
 
     private void MergeOperation(JsonObject target, JsonObject source)
@@ -203,9 +221,14 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
             var combined = target[arrayName] as JsonArray;
             if (combined == null)
                 target[arrayName] = combined = [];
-            foreach (JsonNode? addition in additions)
-                if (arrayName == "x-postman-variants" || !combined.Any(node => JsonNode.DeepEquals(node, addition)))
-                    combined.Add(addition?.DeepClone());
+            for (int i = 0; i < additions.Count; i++)
+            {
+                JsonNode? addition = additions[i];
+                if (arrayName != "x-postman-variants" && combined.Any(node => JsonNode.DeepEquals(node, addition)))
+                    continue;
+                additions[i] = null;
+                combined.Add(addition);
+            }
         }
         MergeDescription(target, source);
     }
@@ -274,9 +297,9 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
         return null;
     }
 
-    private static Dictionary<string, Variable> ReadVariables(JsonNode? node)
+    private static Dictionary<string, Variable> ReadVariables(JsonNode? node, Dictionary<string, Variable>? result = null)
     {
-        var result = new Dictionary<string, Variable>(StringComparer.Ordinal);
+        result ??= new Dictionary<string, Variable>(StringComparer.Ordinal);
         if (node is JsonArray array)
             foreach (JsonObject variable in array.OfType<JsonObject>().Where(value => !Disabled(value)))
                 if (Text(variable["key"] ?? variable["id"]) is { Length: > 0 } key)

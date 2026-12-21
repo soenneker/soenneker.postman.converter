@@ -52,7 +52,8 @@ internal sealed partial class CollectionConverter
             string? authorization = HeaderValue(headers, "Authorization");
             if (!string.IsNullOrWhiteSpace(authorization))
             {
-                string prefix = authorization.Split(' ', 2)[0].ToLowerInvariant();
+                int space = authorization.IndexOf(' ');
+                string prefix = (space < 0 ? authorization : authorization[..space]).ToLowerInvariant();
                 scheme = prefix is "bearer" or "basic" or "digest"
                     ? new JsonObject { ["type"] = "http", ["scheme"] = prefix }
                     : new JsonObject { ["type"] = "apiKey", ["name"] = "Authorization", ["in"] = "header" };
@@ -142,8 +143,11 @@ internal sealed partial class CollectionConverter
         JsonNode? configuration = auth[Text(auth["type"]) ?? ""];
         if (configuration is JsonObject obj)
             return Text(obj[key]);
-        return configuration is JsonArray array
-            ? array.OfType<JsonObject>().Where(item => Text(item["key"]) == key).Select(item => Text(item["value"])).FirstOrDefault() : null;
+        if (configuration is JsonArray array)
+            foreach (JsonNode? node in array)
+                if (node is JsonObject item && Text(item["key"]) == key)
+                    return Text(item["value"]);
+        return null;
     }
 
     private static void RemoveAuthParameter(JsonObject operation, string name, string location)

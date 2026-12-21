@@ -60,18 +60,22 @@ internal sealed partial class CollectionConverter
         }
         if (structuredPath != null)
             path = structuredPath;
-        path = "/" + path.TrimStart('/');
-        path = Variables.Replace(path, match => "{" + match.Groups[1].Value.Trim() + "}");
-        path = Regex.Replace(path, @"(^|/):([^/]+)", "$1{$2}");
+        if (!path.StartsWith('/') || path.StartsWith("//", StringComparison.Ordinal))
+            path = "/" + path.TrimStart('/');
+        if (path.Contains("{{", StringComparison.Ordinal))
+            path = Variables.Replace(path, match => "{" + match.Groups[1].Value.Trim() + "}");
+        if (path.Contains(':'))
+            path = Regex.Replace(path, @"(^|/):([^/]+)", "$1{$2}");
         // Some collections use documentation-style placeholders instead of Postman variables.
         // Leave existing templates and percent-encoded literals intact.
-        path = Regex.Replace(path, @"\{[^{}]+\}|<([^<>/{}]+)>", match =>
-        {
-            if (!match.Groups[1].Success || string.IsNullOrWhiteSpace(match.Groups[1].Value))
-                return match.Value;
-            Warn(operation, $"Angle-bracket placeholder '{match.Value}' was converted to a required path parameter; verify its meaning against the API documentation.");
-            return "{" + match.Groups[1].Value.Trim() + "}";
-        });
+        if (path.Contains('<'))
+            path = Regex.Replace(path, @"\{[^{}]+\}|<([^<>/{}]+)>", match =>
+            {
+                if (!match.Groups[1].Success || string.IsNullOrWhiteSpace(match.Groups[1].Value))
+                    return match.Value;
+                Warn(operation, $"Angle-bracket placeholder '{match.Value}' was converted to a required path parameter; verify its meaning against the API documentation.");
+                return "{" + match.Groups[1].Value.Trim() + "}";
+            });
         JsonObject? serverObject = null;
         if (server.Length > 0)
         {
@@ -80,6 +84,7 @@ internal sealed partial class CollectionConverter
             // Keep unresolved origins as server variables instead of inventing a production host.
             server = Variables.Replace(server, match => "{" + match.Groups[1].Value.Trim() + "}");
             serverObject = new JsonObject { ["url"] = server.TrimEnd('/') };
+            if (!server.Contains('{')) return (path, serverObject);
             var serverVariables = new JsonObject();
             foreach (Match match in Templates.Matches(server))
             {
@@ -99,6 +104,8 @@ internal sealed partial class CollectionConverter
 
     private string ResolveVariables(string input, Dictionary<string, Variable> variables)
     {
+        if (!input.Contains("{{", StringComparison.Ordinal))
+            return input;
         return Resolve(input, new HashSet<string>(StringComparer.Ordinal));
 
         string Resolve(string value, HashSet<string> resolving) => Variables.Replace(value, match =>
@@ -117,39 +124,38 @@ internal sealed partial class CollectionConverter
         ? string.Join(separator, array.Select(value => value is JsonObject obj ? Text(obj["value"]) : Text(value))) : Text(node);
 
     private void AddParameters(JsonObject operation, JsonObject request, string path, Dictionary<string, Variable> variables,
-        Dictionary<string, string> parameterNames)
+        Dictionary<string, string>? parameterNames)
     {
         var parameters = (JsonArray)operation["parameters"]!;
         JsonObject? url = request["url"] as JsonObject;
-        Dictionary<string, Variable> pathVariables = ReadVariables(url?["variable"]);
-        foreach (string key in Templates.Matches(path).Select(match => match.Groups[1].Value).Distinct(StringComparer.Ordinal))
+        if (path.Contains('{'))
         {
-            string original = parameterNames.GetValueOrDefault(key) ?? key;
-            Variable? variable = pathVariables.GetValueOrDefault(original) ?? variables.GetValueOrDefault(original);
-            var parameter = StringParameter(key, "path", variable?.Description);
-            parameter["required"] = true;
-            string? example = _variableOverrides.GetValueOrDefault(original) ?? variable?.Value;
-            if (!string.IsNullOrEmpty(example))
-                AddExample(parameter, JsonValue.Create(example));
-            parameters.Add((JsonNode?)parameter);
+            Dictionary<string, Variable>? pathVariables = url?["variable"] is JsonArray array ? ReadVariables(array) : null;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (Match match = Templates.Match(path); match.Success; match = match.NextMatch())
+            {
+                string key = match.Groups[1].Value;
+                if (!seen.Add(key)) continue;
+                string original = parameterNames?.GetValueOrDefault(key) ?? key;
+                Variable? variable = pathVariables?.GetValueOrDefault(original) ?? variables.GetValueOrDefault(original);
+                var parameter = StringParameter(key, "path", variable?.Description);
+                parameter["required"] = true;
+                string? example = _variableOverrides.GetValueOrDefault(original) ?? variable?.Value;
+                if (!string.IsNullOrEmpty(example))
+                    AddExample(parameter, JsonValue.Create(example));
+                parameters.Add((JsonNode?)parameter);
+            }
         }
 
-        JsonArray queries = url?["query"] as JsonArray ?? ParseRawQuery(url == null ? Text(request["url"]) : Text(url["raw"]));
-        foreach (JsonObject query in queries.OfType<JsonObject>().Where(value => !Disabled(value)))
+        if (url?["query"] is JsonArray queries)
         {
-            if (Text(query["key"]) is not { Length: > 0 } key)
-                continue;
-            string? value = Text(query["value"]);
-            var parameter = StringParameter(key, "query", Description(query["description"]));
-            if (Text(parameter["description"]) == null && value != null)
-            {
-                Match match = Variables.Match(value);
-                if (match.Success && variables.GetValueOrDefault(match.Groups[1].Value.Trim())?.Description is { } description)
-                    parameter["description"] = description;
-            }
-            AddExample(parameter, JsonValue.Create(value ?? ""));
-            AddWireParameter(parameters, parameter, repeated: true);
+            foreach (JsonNode? node in queries)
+                if (node is JsonObject query && !Disabled(query) && Text(query["key"]) is { Length: > 0 } key)
+                    AddQuery(parameters, variables, key, Text(query["value"]), Description(query["description"]));
         }
+        else
+            AddRawQuery(parameters, variables, url == null ? Text(request["url"]) : Text(url["raw"]));
+
         foreach (JsonObject header in Headers(request["header"]))
         {
             string? key = Text(header["key"]);
@@ -160,11 +166,16 @@ internal sealed partial class CollectionConverter
             string value = Text(header["value"]) ?? "";
             if (key.Equals("Cookie", StringComparison.OrdinalIgnoreCase))
             {
-                foreach (string cookie in value.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                foreach (Range range in value.AsSpan().Split(';'))
                 {
-                    string[] parts = cookie.Split('=', 2);
-                    var parameter = StringParameter(parts[0], "cookie", Description(header["description"]));
-                    AddExample(parameter, JsonValue.Create(parts.Length == 2 ? parts[1] : ""));
+                    ReadOnlySpan<char> cookie = value.AsSpan(range).Trim();
+                    if (cookie.IsEmpty)
+                        continue;
+
+                    int separator = cookie.IndexOf('=');
+                    string name = (separator < 0 ? cookie : cookie[..separator]).ToString();
+                    var parameter = StringParameter(name, "cookie", Description(header["description"]));
+                    AddExample(parameter, JsonValue.Create(separator < 0 ? "" : cookie[(separator + 1)..].ToString()));
                     AddWireParameter(parameters, parameter, repeated: false);
                 }
                 continue;
@@ -208,20 +219,46 @@ internal sealed partial class CollectionConverter
         MergeDescription(existing, parameter);
     }
 
-    private static JsonArray ParseRawQuery(string? raw)
+    private static void AddQuery(JsonArray parameters, Dictionary<string, Variable> variables, string key, string? value, string? description)
     {
-        var result = new JsonArray();
-        if (raw == null || raw.IndexOf('?') < 0)
-            return result;
-        string query = raw[(raw.IndexOf('?') + 1)..].Split('#', 2)[0];
-        foreach (string part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        var parameter = StringParameter(key, "query", description);
+        if (Text(parameter["description"]) == null && value != null && value.Contains("{{", StringComparison.Ordinal))
         {
-            string[] pair = part.Split('=', 2);
-            result.Add((JsonNode?)new JsonObject { ["key"] = DecodeQuery(pair[0]), ["value"] = pair.Length == 2 ? DecodeQuery(pair[1]) : "" });
+            Match match = Variables.Match(value);
+            if (match.Success && variables.GetValueOrDefault(match.Groups[1].Value.Trim())?.Description is { } resolved)
+                parameter["description"] = resolved;
         }
-        return result;
+        AddExample(parameter, JsonValue.Create(value ?? ""));
+        AddWireParameter(parameters, parameter, repeated: true);
     }
-    private static string DecodeQuery(string value) => Uri.UnescapeDataString(value.Replace("+", " "));
+
+    private static void AddRawQuery(JsonArray parameters, Dictionary<string, Variable> variables, string? raw)
+    {
+        int start = raw?.IndexOf('?') ?? -1;
+        if (start < 0)
+            return;
+
+        ReadOnlySpan<char> query = raw.AsSpan(start + 1);
+        int fragment = query.IndexOf('#');
+        if (fragment >= 0)
+            query = query[..fragment];
+
+        foreach (Range range in query.Split('&'))
+        {
+            ReadOnlySpan<char> part = query[range];
+            if (part.IsEmpty)
+                continue;
+
+            int separator = part.IndexOf('=');
+            string key = DecodeQuery(separator < 0 ? part : part[..separator]);
+            string value = separator < 0 ? "" : DecodeQuery(part[(separator + 1)..]);
+            if (key.Length != 0)
+                AddQuery(parameters, variables, key, value, null);
+        }
+    }
+
+    private static string DecodeQuery(ReadOnlySpan<char> value) =>
+        value.Contains('+') ? Uri.UnescapeDataString(value.ToString().Replace('+', ' ')) : Uri.UnescapeDataString(value);
 
     private static IEnumerable<JsonObject> Headers(JsonNode? node)
     {
@@ -232,7 +269,24 @@ internal sealed partial class CollectionConverter
         return raw.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => line.Split(':', 2)).Where(parts => parts.Length == 2)
             .Select(parts => new JsonObject { ["key"] = parts[0].Trim(), ["value"] = parts[1].Trim() });
     }
-    private static string? HeaderValue(JsonNode? headers, string name) => Headers(headers)
-        .Where(header => string.Equals(Text(header["key"]), name, StringComparison.OrdinalIgnoreCase))
-        .Select(header => Text(header["value"])).FirstOrDefault();
+    private static string? HeaderValue(JsonNode? headers, string name)
+    {
+        if (headers is JsonArray array)
+        {
+            foreach (JsonNode? node in array)
+                if (node is JsonObject header && !Disabled(header) && string.Equals(Text(header["key"]), name, StringComparison.OrdinalIgnoreCase))
+                    return Text(header["value"]);
+        }
+        else if (Text(headers) is string raw)
+        {
+            foreach (Range range in raw.AsSpan().Split('\n'))
+            {
+                ReadOnlySpan<char> line = raw.AsSpan(range);
+                int colon = line.IndexOf(':');
+                if (colon >= 0 && line[..colon].Trim().Equals(name, StringComparison.OrdinalIgnoreCase))
+                    return line[(colon + 1)..].Trim().ToString();
+            }
+        }
+        return null;
+    }
 }

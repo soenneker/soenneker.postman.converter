@@ -20,12 +20,13 @@ internal sealed partial class CollectionConverter
         {
             case "raw":
                 string raw = Text(body["raw"]) ?? "";
+                JsonNode? parsed = null;
                 contentType ??= Text(body["options"]?["raw"]?["language"]) switch
                 {
                     "json" => "application/json", "xml" => "application/xml", "html" => "text/html",
-                    "javascript" => "application/javascript", "text" => "text/plain", _ => InferMediaType(raw)
+                    "javascript" => "application/javascript", "text" => "text/plain", _ => InferMediaType(raw, out parsed)
                 };
-                media = BodyMedia(raw, contentType, operation);
+                media = BodyMedia(raw, contentType, operation, parsed: parsed);
                 break;
             case "urlencoded":
             case "formdata":
@@ -64,14 +65,14 @@ internal sealed partial class CollectionConverter
         operation["requestBody"] = requestBody;
     }
 
-    private JsonObject BodyMedia(string raw, string contentType, JsonObject operation, string? exampleName = null)
+    private JsonObject BodyMedia(string raw, string contentType, JsonObject operation, string? exampleName = null, JsonNode? parsed = null)
     {
         var media = new JsonObject();
         if (IsJsonMediaType(contentType))
         {
             try
             {
-                JsonNode? value = JsonNode.Parse(raw);
+                JsonNode? value = parsed ?? JsonNode.Parse(raw);
                 media["schema"] = InferSchema(value);
                 AddExample(media, value, exampleName);
             }
@@ -210,7 +211,7 @@ internal sealed partial class CollectionConverter
                 var responseHeader = new JsonObject { ["schema"] = new JsonObject { ["type"] = "string" } };
                 SetDescription(responseHeader, header["description"]);
                 AddExample(responseHeader, JsonValue.Create(Text(header["value"]) ?? ""));
-                string existingKey = headers.Select(pair => pair.Key).FirstOrDefault(name => name.Equals(key, StringComparison.OrdinalIgnoreCase)) ?? key;
+                string existingKey = HeaderKey(headers, key);
                 if (headers[existingKey] is JsonObject existingHeader)
                     MergeExamples(existingHeader, responseHeader);
                 else
@@ -225,8 +226,9 @@ internal sealed partial class CollectionConverter
                     Warn(operation, $"Saved {code} response contains a body forbidden by HTTP semantics; retained only in x-postman-variants.");
                 else
                 {
-                    string type = MediaType(HeaderValue(example["header"], "Content-Type")) ?? InferMediaType(raw);
-                    response["content"] = new JsonObject { [type] = BodyMedia(raw, type, operation, Text(example["name"])) };
+                    JsonNode? parsed = null;
+                    string type = MediaType(HeaderValue(example["header"], "Content-Type")) ?? InferMediaType(raw, out parsed);
+                    response["content"] = new JsonObject { [type] = BodyMedia(raw, type, operation, Text(example["name"]), parsed) };
                 }
             }
             if (responses[code] is JsonObject existing)
@@ -249,11 +251,28 @@ internal sealed partial class CollectionConverter
         }
     }
 
-    private static string? MediaType(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Split(';', 2)[0].Trim();
-    private static bool IsJsonMediaType(string type) => type.Equals("application/json", StringComparison.OrdinalIgnoreCase) || type.EndsWith("+json", StringComparison.OrdinalIgnoreCase);
-    private static string InferMediaType(string raw)
+    private static string HeaderKey(JsonObject headers, string key)
     {
-        try { JsonNode.Parse(raw); return "application/json"; }
+        foreach (var pair in headers)
+            if (pair.Key.Equals(key, StringComparison.OrdinalIgnoreCase))
+                return pair.Key;
+
+        return key;
+    }
+
+    private static string? MediaType(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return null;
+
+        int separator = value.IndexOf(';');
+        return separator < 0 ? value.Trim() : value.AsSpan(0, separator).Trim().ToString();
+    }
+    private static bool IsJsonMediaType(string type) => type.Equals("application/json", StringComparison.OrdinalIgnoreCase) || type.EndsWith("+json", StringComparison.OrdinalIgnoreCase);
+    private static string InferMediaType(string raw, out JsonNode? parsed)
+    {
+        parsed = null;
+        try { parsed = JsonNode.Parse(raw); return "application/json"; }
         catch (JsonException)
         {
             try
@@ -378,7 +397,7 @@ internal sealed partial class CollectionConverter
         if (key.Length == 0) key = "example1";
         string candidate = key;
         for (int i = 2; examples.ContainsKey(candidate); i++) candidate = key + "_" + i;
-        var example = new JsonObject { ["value"] = value?.DeepClone() };
+        var example = new JsonObject { ["value"] = value?.Parent == null ? value : value.DeepClone() };
         if (name != null) example["summary"] = name;
         examples[candidate] = example;
     }
@@ -426,7 +445,7 @@ internal sealed partial class CollectionConverter
                 target["headers"] = existingHeaders = new JsonObject();
             foreach (var pair in headers)
             {
-                string key = existingHeaders.Select(header => header.Key).FirstOrDefault(name => name.Equals(pair.Key, StringComparison.OrdinalIgnoreCase)) ?? pair.Key;
+                string key = HeaderKey(existingHeaders, pair.Key);
                 if (existingHeaders[key] is JsonObject existing) MergeExamples(existing, (JsonObject)pair.Value!);
                 else existingHeaders[key] = pair.Value!.DeepClone();
             }
