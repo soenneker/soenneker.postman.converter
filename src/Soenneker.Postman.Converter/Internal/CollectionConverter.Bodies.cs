@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text;
+using Soenneker.Utils.PooledStringBuilders;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -112,7 +112,8 @@ internal sealed partial class CollectionConverter
 
     private static string ReplaceUnquotedVariables(string raw, string marker)
     {
-        var builder = new StringBuilder(raw.Length);
+        using var builder = new PooledStringBuilder(stackalloc char[256]);
+        int start = 0;
         bool quoted = false;
         bool escaped = false;
         for (int i = 0; i < raw.Length; i++)
@@ -123,16 +124,23 @@ internal sealed partial class CollectionConverter
                 int end = raw.IndexOf("}}", i + 2, StringComparison.Ordinal);
                 if (end >= 0)
                 {
-                    builder.Append('"').Append(marker).Append('"');
+                    builder.Append(raw.AsSpan(start, i - start));
+                    builder.Append('"');
+                    builder.Append(marker);
+                    builder.Append('"');
+                    start = end + 2;
                     i = end + 1;
                     continue;
                 }
             }
-            builder.Append(value);
             if (escaped) { escaped = false; continue; }
             if (quoted && value == '\\') { escaped = true; continue; }
             if (value == '"') quoted = !quoted;
         }
+        if (start == 0)
+            return raw;
+
+        builder.Append(raw.AsSpan(start));
         return builder.ToString();
     }
 
