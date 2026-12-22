@@ -21,6 +21,21 @@ public sealed class PostmanConverterTests : HostedUnitTest
     }
 
     [Test]
+    public async System.Threading.Tasks.Task Concurrent_serializations_keep_document_text_isolated(System.Threading.CancellationToken cancellationToken)
+    {
+        await System.Threading.Tasks.Parallel.ForAsync(0, 64, cancellationToken, (index, token) =>
+        {
+            string title = $"Document-{index}-" + new string('x', index % 3 == 0 ? 6_000 : 8);
+            var document = new OpenApiDocument { Info = new OpenApiInfo { Title = title, Version = "1" }, Paths = new OpenApiPaths() };
+            string json = _util.ToJson(document);
+            using var result = System.Text.Json.JsonDocument.Parse(json);
+            if (result.RootElement.GetProperty("info").GetProperty("title").GetString() != title)
+                throw new System.InvalidOperationException("Serialized title did not match its document.");
+            return System.Threading.Tasks.ValueTask.CompletedTask;
+        });
+    }
+
+    [Test]
     public async ValueTask Concurrent_conversions_keep_operation_ids_isolated(CancellationToken cancellationToken)
     {
         const string collection = """

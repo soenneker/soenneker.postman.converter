@@ -118,15 +118,30 @@ public sealed class PostmanConverter : IPostmanConverter
             .NoSync();
     }
 
+    // OpenApiJsonWriter needs a TextWriter. Keep one bounded buffer, never the writer or its culture.
+    private static StringBuilder? _serializationBuffer;
+
     public string ToJson(OpenApiDocument document)
     {
         ArgumentNullException.ThrowIfNull(document);
 
-        using var stringWriter = new StringWriter(new StringBuilder(4096));
-        var writer = new OpenApiJsonWriter(stringWriter);
-        document.SerializeAsV3(writer);
+        StringBuilder buffer = Interlocked.Exchange(ref _serializationBuffer, null) ?? new StringBuilder(4096);
+        try
+        {
+            using var stringWriter = new StringWriter(buffer);
+            var writer = new OpenApiJsonWriter(stringWriter);
+            document.SerializeAsV3(writer);
 
-        return stringWriter.ToString();
+            return stringWriter.ToString();
+        }
+        finally
+        {
+            if (buffer.Capacity <= 32_768)
+            {
+                buffer.Clear();
+                Interlocked.CompareExchange(ref _serializationBuffer, buffer, null);
+            }
+        }
     }
 
     private async ValueTask Save(string openApiFilePath, string json, CancellationToken cancellationToken)
