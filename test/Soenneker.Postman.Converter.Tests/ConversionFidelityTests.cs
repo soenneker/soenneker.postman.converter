@@ -219,7 +219,7 @@ public sealed class ConversionFidelityTests : HostedUnitTest
         JsonObject document = await Convert(Collection("""
             {"name":"OAuth","request":{"url":"https://example.com/test","auth":{"type":"oauth2","oauth2":[
              {"key":"grant_type","value":"client_credentials"},{"key":"accessTokenUrl","value":"https://identity.example.com/token"},
-             {"key":"scope","value":"read write"},{"key":"clientSecret","value":"secret"}]}}}
+             {"key":"scope","value":"read write read"},{"key":"clientSecret","value":"secret"}]}}}
             """), cancellationToken);
         JsonNode flow = document["components"]!["securitySchemes"]!["oauth2Auth"]!["flows"]!["clientCredentials"]!;
         String(flow["tokenUrl"]).Should().Be("https://identity.example.com/token");
@@ -522,6 +522,20 @@ public sealed class ConversionFidelityTests : HostedUnitTest
             {"request":{"url":"https://example.com/value"},"response":[{"body":"{\"value\":1}"}]}
             """), cancellationToken, new PostmanConversionOptions { InferSuccessResponsesFromBodies = false });
         ((JsonObject)Operation(document, "/value")["responses"]!).Select(pair => pair.Key).Should().BeEquivalentTo("default");
+    }
+
+    [Test]
+    public async ValueTask Repeated_codes_are_unambiguous_and_distinct_documented_codes_keep_their_order(CancellationToken cancellationToken)
+    {
+        JsonObject document = await Convert(Collection("""
+            {"request":{"url":"https://example.com/repeat"},"response":[{"name":"201 Created (201)"}]},
+            {"request":{"url":"https://example.com/mixed"},"response":[{"name":"201 or 204"}]},
+            {"request":{"url":"https://example.com/multiple","description":"Successful response returns 204. Successful response returns 201. Successful response returns 204."}}
+            """), cancellationToken);
+        Operation(document, "/repeat")["responses"]!["201"].Should().NotBeNull();
+        Operation(document, "/mixed")["responses"]!["default"].Should().NotBeNull();
+        JsonObject responses = (JsonObject)Operation(document, "/multiple")["responses"]!;
+        responses.Select(pair => pair.Key).Should().Equal("204", "201");
     }
 
     [Test]

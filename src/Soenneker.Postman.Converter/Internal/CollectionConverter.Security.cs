@@ -106,15 +106,19 @@ internal sealed partial class CollectionConverter
         string scopeValue = AuthValue(auth, "scope") ?? "";
         scopeValue = ResolveVariables(scopeValue, variables);
         var scopes = new JsonObject();
-        if (Variables.IsMatch(scopeValue))
+        if (scopeValue.Length > 0 && Variables.IsMatch(scopeValue))
             Warn(operation, "OAuth2 scopes contain unresolved variables and cannot be enumerated.");
-        else
+        else if (scopeValue.Length > 0)
         {
             if (scopeValue.Contains(','))
                 Warn(operation, "Comma-separated OAuth2 scopes were interpreted as individual scopes; confirm the authorization server's scope format.");
-            foreach (string scope in scopeValue.Split([' ', ',', '\r', '\n', '\t'], StringSplitOptions.RemoveEmptyEntries).Distinct(StringComparer.Ordinal))
+            foreach (Range range in scopeValue.AsSpan().SplitAny(" ,\r\n\t"))
             {
-                scopes[scope] = "Scope listed in the Postman authentication configuration.";
+                if (range.Start.Value == range.End.Value)
+                    continue;
+                string scope = scopeValue[range];
+                if (!scopes.ContainsKey(scope))
+                    scopes[scope] = "Scope listed in the Postman authentication configuration.";
             }
         }
         var flow = new JsonObject { ["scopes"] = scopes };

@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Text.Json;
@@ -66,19 +68,70 @@ internal sealed partial class CollectionConverter
 
     private static bool IsStatusCode(string value) => value.Length == 3 && int.TryParse(value, out int status) && status >= 100 && status <= 599;
 
-    private static string? StatusFromText(string? text, bool allowReasonPhrase)
+    private static string? StatusFromText(ReadOnlySpan<char> text, bool allowReasonPhrase)
     {
-        if (string.IsNullOrWhiteSpace(text))
+        text = text.Trim();
+        if (text.IsEmpty)
             return null;
-        string[] codes = Regex.Matches(text, @"(?<![A-Za-z0-9])[1-5][0-9]{2}(?![A-Za-z0-9])")
-            .Select(match => match.Value).Distinct(StringComparer.Ordinal).ToArray();
-        if (codes.Length == 1)
-            return codes[0];
-        if (codes.Length > 1)
+
+        ReadOnlySpan<char> code = default;
+        for (int i = 0; i <= text.Length - 3; i++)
+        {
+            int next = text[i..^2].IndexOfAnyInRange('1', '5');
+            if (next < 0)
+                break;
+            i += next;
+
+            if ((i != 0 && char.IsAsciiLetterOrDigit(text[i - 1])) ||
+                !char.IsAsciiDigit(text[i + 1]) || !char.IsAsciiDigit(text[i + 2]) ||
+                (i + 3 < text.Length && char.IsAsciiLetterOrDigit(text[i + 3])))
+                continue;
+
+            ReadOnlySpan<char> candidate = text.Slice(i, 3);
+            if (!code.IsEmpty && !code.SequenceEqual(candidate))
+                return null;
+            code = candidate;
+            i += 2;
+        }
+        if (!code.IsEmpty)
+            return code.ToString();
+        if (!allowReasonPhrase)
             return null;
-        string reason = Regex.Replace(text.Trim(), @"[\s_-]", "");
-        return allowReasonPhrase && Enum.TryParse(reason, ignoreCase: true, out HttpStatusCode status) && Enum.IsDefined(status)
-            ? ((int)status).ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
+
+        char[]? rented = null;
+        Span<char> buffer = text.Length <= 256 ? stackalloc char[text.Length] : (rented = ArrayPool<char>.Shared.Rent(text.Length));
+        try
+        {
+            int count = 0;
+            foreach (char c in text)
+                if (c is not ('_' or '-') && !char.IsWhiteSpace(c))
+                    buffer[count++] = c;
+
+            return Enum.TryParse(buffer[..count], ignoreCase: true, out HttpStatusCode status) && Enum.IsDefined(status)
+                ? ((int)status).ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
+        }
+        finally
+        {
+            if (rented != null)
+                ArrayPool<char>.Shared.Return(rented, clearArray: true);
+        }
+    }
+
+    private static List<string>? DocumentedSuccessCodes(string description)
+    {
+        List<string>? codes = null;
+        Span<bool> seen = stackalloc bool[100];
+        seen.Clear();
+        foreach (var match in Regex.EnumerateMatches(description, @"(?i)\bsuccessful\s+response\s+returns?[^\r\n.]{0,70}?\b2[0-9]{2}\b"))
+        {
+            ReadOnlySpan<char> code = description.AsSpan(match.Index + match.Length - 3, 3);
+            int index = (code[1] - '0') * 10 + code[2] - '0';
+            if (seen[index])
+                continue;
+            seen[index] = true;
+            (codes ??= []).Add(code.ToString());
+        }
+        return codes;
     }
 
     private JsonArray ReadResponseExamples(JsonObject item, JsonObject request, JsonObject operation)
@@ -87,45 +140,85 @@ internal sealed partial class CollectionConverter
         string? description = Description(request["description"] ?? item["description"]);
         if (!string.IsNullOrWhiteSpace(description))
         {
-            string[] documentedSuccessCodes = Regex.Matches(description, @"(?i)\bsuccessful\s+response\s+returns?[^\r\n.]{0,70}?\b(2[0-9]{2})\b")
-                .Select(match => match.Groups[1].Value).Distinct(StringComparer.Ordinal).ToArray();
-            if (documentedSuccessCodes.Length == 1)
-                foreach (JsonObject example in result.OfType<JsonObject>())
-                    example["x-postman-documented-success-status"] = documentedSuccessCodes[0];
+            List<string>? documentedSuccessCodes = DocumentedSuccessCodes(description);
+            string? success = documentedSuccessCodes is { Count: 1 } ? documentedSuccessCodes[0] : null;
+            if (success != null)
+                foreach (JsonNode? node in result)
+                    if (node is JsonObject example)
+                        example["x-postman-documented-success-status"] = success;
+
+            if (!description.Contains('`'))
+                return AddDocumentedResponses(result, documentedSuccessCodes);
+
             // Restrict JSON extraction to explicitly labelled response sections, never request examples.
             bool responseSection = false;
             string? sectionCode = null;
-            string[] lines = description.Replace("\r", "", StringComparison.Ordinal).Split('\n');
-            for (int i = 0; i < lines.Length; i++)
+            ReadOnlySpan<char> content = description.Replace("\r", "", StringComparison.Ordinal);
+            int bodyStart = -1;
+            foreach (Range range in content.Split('\n'))
             {
-                string line = lines[i].Trim();
-                if (line.StartsWith('#') || Regex.IsMatch(line, @"^(?:\*\*)?(?:sample\s+)?(?:success(?:ful)?\s+|error\s+)?(?:response|request)\b", RegexOptions.IgnoreCase))
+                ReadOnlySpan<char> line = content[range].Trim();
+                if (line.StartsWith("```", StringComparison.Ordinal))
+                {
+                    if (bodyStart < 0)
+                        bodyStart = range.End.Value + 1;
+                    else
+                    {
+                        if (responseSection)
+                        {
+                            int end = Math.Max(bodyStart, range.Start.Value - 1);
+                            AddDocumentedExample(content[bodyStart..end].ToString(), sectionCode, success, result, operation);
+                        }
+                        bodyStart = -1;
+                    }
+                    continue;
+                }
+                if (bodyStart >= 0)
+                    continue;
+
+                // The shortest non-Markdown heading is "request".
+                if ((!line.IsEmpty && line[0] == '#') || line.Length >= 7 && Regex.IsMatch(line, @"^(?:\*\*)?(?:sample\s+)?(?:success(?:ful)?\s+|error\s+)?(?:response|request)\b", RegexOptions.IgnoreCase))
                 {
                     responseSection = Regex.IsMatch(line, @"\bresponse\b", RegexOptions.IgnoreCase) && !Regex.IsMatch(line, @"\brequest\b", RegexOptions.IgnoreCase);
                     sectionCode = responseSection ? StatusFromText(line, false) : null;
                     if (responseSection && Regex.IsMatch(line, @"\berror\b", RegexOptions.IgnoreCase) && sectionCode == null)
                         sectionCode = "default";
                 }
-                if (!line.StartsWith("```", StringComparison.Ordinal))
-                    continue;
-                int start = ++i;
-                while (i < lines.Length && !lines[i].TrimStart().StartsWith("```", StringComparison.Ordinal)) i++;
-                if (!responseSection || i == lines.Length)
-                    continue;
-                string body = string.Join('\n', lines[start..i]);
-                try { JsonNode.Parse(body, documentOptions: new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip }); }
-                catch (JsonException) { continue; }
-                var example = new JsonObject { ["name"] = "Documented response", ["body"] = body, ["x-postman-response-inference"] = "description-response-example" };
-                if (sectionCode != null) example["code"] = sectionCode;
-                else if (documentedSuccessCodes.Length == 1) example["x-postman-documented-success-status"] = documentedSuccessCodes[0];
-                result.Add((JsonNode?)example);
-                Warn(operation, "A JSON example from a documented response section was included in the response contract.");
             }
-            foreach (string code in documentedSuccessCodes)
+            return AddDocumentedResponses(result, documentedSuccessCodes);
+        }
+        return result;
+    }
+
+    private void AddDocumentedExample(string body, string? sectionCode, string? success, JsonArray result, JsonObject operation)
+    {
+        try { JsonNode.Parse(body, documentOptions: new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip }); }
+        catch (JsonException) { return; }
+        var example = new JsonObject { ["name"] = "Documented response", ["body"] = body, ["x-postman-response-inference"] = "description-response-example" };
+        if (sectionCode != null) example["code"] = sectionCode;
+        else if (success != null) example["x-postman-documented-success-status"] = success;
+        result.Add((JsonNode?)example);
+        Warn(operation, "A JSON example from a documented response section was included in the response contract.");
+    }
+
+    private static JsonArray AddDocumentedResponses(JsonArray result, List<string>? codes)
+    {
+        if (codes == null)
+            return result;
+
+        foreach (string code in codes)
+        {
+            bool found = false;
+            foreach (JsonNode? node in result)
             {
-                if (!result.OfType<JsonObject>().Any(example => Text(example["code"]) == code))
-                    result.Add((JsonNode?)new JsonObject { ["code"] = code, ["name"] = "Documented success response", ["x-postman-response-inference"] = "description-status" });
+                if (node is JsonObject example && Text(example["code"]) == code)
+                {
+                    found = true;
+                    break;
+                }
             }
+            if (!found)
+                result.Add((JsonNode?)new JsonObject { ["code"] = code, ["name"] = "Documented success response", ["x-postman-response-inference"] = "description-status" });
         }
         return result;
     }
