@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Soenneker.Utils.PooledStringBuilders;
 
 namespace Soenneker.Postman.Converter.Internal;
 
@@ -32,11 +33,11 @@ internal sealed partial class CollectionConverter
 
         string server = "";
         string path;
-        Match prefixVariable = Regex.Match(url, @"^\{\{\s*([^{}]+?)\s*\}\}(?=/|$)");
-        if (prefixVariable.Success)
+        int prefixLength = GetVariablePrefixLength(url);
+        if (prefixLength > 0)
         {
-            server = ResolveVariables(prefixVariable.Value, variables);
-            path = url[prefixVariable.Length..];
+            server = ResolveVariables(url[..prefixLength], variables);
+            path = url[prefixLength..];
         }
         else
         {
@@ -62,8 +63,7 @@ internal sealed partial class CollectionConverter
             path = structuredPath;
         if (!path.StartsWith('/') || path.StartsWith("//", StringComparison.Ordinal))
             path = "/" + path.TrimStart('/');
-        if (path.Contains("{{", StringComparison.Ordinal))
-            path = Variables.Replace(path, match => "{" + match.Groups[1].Value.Trim() + "}");
+        path = NormalizeTemplates(path);
         if (path.Contains(':'))
             path = Regex.Replace(path, @"(^|/):([^/]+)", "$1{$2}");
         // Some collections use documentation-style placeholders instead of Postman variables.
@@ -79,16 +79,16 @@ internal sealed partial class CollectionConverter
         JsonObject? serverObject = null;
         if (server.Length > 0)
         {
-            if (Regex.IsMatch(server, @"^\{\{[^{}]+\}\}[^/:.{}]+"))
+            if (server.StartsWith("{{", StringComparison.Ordinal) && Regex.IsMatch(server, @"^\{\{[^{}]+\}\}[^/:.{}]+"))
                 Warn(operation, "A base URL variable is concatenated with literal text without a slash. The source URL is preserved; verify its environment value and separator.");
             // Keep unresolved origins as server variables instead of inventing a production host.
-            server = Variables.Replace(server, match => "{" + match.Groups[1].Value.Trim() + "}");
+            server = NormalizeTemplates(server);
             serverObject = new JsonObject { ["url"] = server.TrimEnd('/') };
             if (!server.Contains('{')) return (path, serverObject);
             var serverVariables = new JsonObject();
-            foreach (Match match in Templates.Matches(server))
+            foreach (ValueMatch match in Templates.EnumerateMatches(server))
             {
-                string key = match.Groups[1].Value;
+                string key = server.Substring(match.Index + 1, match.Length - 2);
                 if (serverVariables.ContainsKey(key))
                     continue;
                 serverVariables[key] = new JsonObject { ["default"] = "", ["description"] = $"Unresolved Postman variable '{key}'. Supply its environment value before calling this API." };
@@ -102,26 +102,110 @@ internal sealed partial class CollectionConverter
         return (path, serverObject);
     }
 
-    private string ResolveVariables(string input, Dictionary<string, Variable> variables)
+    private static int GetVariablePrefixLength(string url)
+    {
+        if (!url.StartsWith("{{", StringComparison.Ordinal))
+            return 0;
+
+        var matches = Variables.EnumerateMatches(url);
+        if (!matches.MoveNext() || matches.Current.Index != 0)
+            return 0;
+
+        int end = matches.Current.Length;
+        return end == url.Length || url[end] == '/' || (end == url.Length - 1 && url[end] == '\n') ? end : 0;
+    }
+
+    private static ReadOnlySpan<char> VariableName(string input, ValueMatch match) =>
+        input.AsSpan(match.Index + 2, match.Length - 4).Trim();
+
+    private static string NormalizeTemplates(string input)
     {
         if (!input.Contains("{{", StringComparison.Ordinal))
             return input;
-        return Resolve(input, new HashSet<string>(StringComparer.Ordinal));
 
-        string Resolve(string value, HashSet<string> resolving) => Variables.Replace(value, match =>
+        using var output = new PooledStringBuilder(stackalloc char[256]);
+        int copied = 0;
+        foreach (ValueMatch match in Variables.EnumerateMatches(input))
         {
-            string key = match.Groups[1].Value.Trim();
-            string? replacement = _variableOverrides.TryGetValue(key, out string? supplied) ? supplied : variables.GetValueOrDefault(key)?.Value;
-            if (string.IsNullOrEmpty(replacement) || !resolving.Add(key))
-                return match.Value;
-            string result = Resolve(replacement, resolving);
-            resolving.Remove(key);
-            return result;
-        });
+            output.Append(input.AsSpan(copied, match.Index - copied));
+            output.Append('{');
+            output.Append(VariableName(input, match));
+            output.Append('}');
+            copied = match.Index + match.Length;
+        }
+
+        if (copied == 0)
+            return input;
+
+        output.Append(input.AsSpan(copied));
+        return output.ToString();
     }
 
-    private static string? JoinUrlPart(JsonNode? node, string separator) => node is JsonArray array
-        ? string.Join(separator, array.Select(value => value is JsonObject obj ? Text(obj["value"]) : Text(value))) : Text(node);
+    private string ResolveVariables(string input, Dictionary<string, Variable> variables, HashSet<string>? resolving = null)
+    {
+        if (!input.Contains("{{", StringComparison.Ordinal))
+            return input;
+
+        var output = new PooledStringBuilder(Span<char>.Empty);
+        try
+        {
+            int copied = 0;
+            foreach (ValueMatch match in Variables.EnumerateMatches(input))
+            {
+                string key = VariableName(input, match).ToString();
+                string? replacement = _variableOverrides.TryGetValue(key, out string? supplied) ? supplied : variables.GetValueOrDefault(key)?.Value;
+                if (string.IsNullOrEmpty(replacement))
+                    continue;
+
+                if (replacement.Contains("{{", StringComparison.Ordinal))
+                {
+                    resolving ??= new HashSet<string>(StringComparer.Ordinal);
+                    if (!resolving.Add(key))
+                        continue;
+                    replacement = ResolveVariables(replacement, variables, resolving);
+                    resolving.Remove(key);
+                }
+
+                if (match.Length == input.Length)
+                    return replacement;
+
+                output.Append(input.AsSpan(copied, match.Index - copied));
+                output.Append(replacement);
+                copied = match.Index + match.Length;
+            }
+
+            if (copied == 0)
+                return input;
+
+            output.Append(input.AsSpan(copied));
+            return output.ToString();
+        }
+        finally
+        {
+            output.Dispose(clear: true);
+        }
+    }
+
+    private static string? JoinUrlPart(JsonNode? node, string separator)
+    {
+        if (node is not JsonArray array)
+            return Text(node);
+        if (array.Count == 0)
+            return string.Empty;
+        if (array.Count == 1)
+            return Part(array[0]) ?? string.Empty;
+
+        using var output = new PooledStringBuilder(stackalloc char[128]);
+        output.Append(Part(array[0]));
+        for (int i = 1; i < array.Count; i++)
+        {
+            output.Append(separator);
+            output.Append(Part(array[i]));
+        }
+        return output.ToString();
+
+        static string? Part(JsonNode? value) => value is JsonObject obj ? Text(obj["value"]) : Text(value);
+    }
 
     private void AddParameters(JsonObject operation, JsonObject request, string path, Dictionary<string, Variable> variables,
         Dictionary<string, string>? parameterNames)
@@ -132,9 +216,9 @@ internal sealed partial class CollectionConverter
         {
             Dictionary<string, Variable>? pathVariables = url?["variable"] is JsonArray array ? ReadVariables(array) : null;
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            for (Match match = Templates.Match(path); match.Success; match = match.NextMatch())
+            foreach (ValueMatch match in Templates.EnumerateMatches(path))
             {
-                string key = match.Groups[1].Value;
+                string key = path.Substring(match.Index + 1, match.Length - 2);
                 if (!seen.Add(key)) continue;
                 string original = parameterNames?.GetValueOrDefault(key) ?? key;
                 Variable? variable = pathVariables?.GetValueOrDefault(original) ?? variables.GetValueOrDefault(original);
@@ -223,8 +307,8 @@ internal sealed partial class CollectionConverter
         var parameter = StringParameter(key, "query", description);
         if (Text(parameter["description"]) == null && value != null && value.Contains("{{", StringComparison.Ordinal))
         {
-            Match match = Variables.Match(value);
-            if (match.Success && variables.GetValueOrDefault(match.Groups[1].Value.Trim())?.Description is { } resolved)
+            var matches = Variables.EnumerateMatches(value);
+            if (matches.MoveNext() && variables.GetValueOrDefault(VariableName(value, matches.Current).ToString())?.Description is { } resolved)
                 parameter["description"] = resolved;
         }
         AddExample(parameter, JsonValue.Create(value ?? ""));

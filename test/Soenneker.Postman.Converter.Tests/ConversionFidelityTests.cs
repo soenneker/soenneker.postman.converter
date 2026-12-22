@@ -241,6 +241,23 @@ public sealed class ConversionFidelityTests : HostedUnitTest
     }
 
     [Test]
+    public async ValueTask Nested_and_repeated_variables_preserve_path_names_and_unresolved_server_values(CancellationToken cancellationToken)
+    {
+        JsonObject document = await Convert(Collection("""
+            {"name":"Fetch","request":{"url":"{{ base }}/things/{{ id }}/{{id}}/{{ version }}"}},
+            {"name":"Other","request":{"url":"{{base}}/things/:item/:item/:revision"}}
+            """), cancellationToken, new PostmanConversionOptions
+        {
+            Variables = new Dictionary<string, string?> { ["base"] = "https://{{host}}/{{ version }}", ["version"] = "v1" }
+        });
+
+        JsonObject operation = Operation(document, "/things/{id}/{id}/{version}");
+        String(operation["servers"]![0]!["url"]).Should().Be("https://{host}/v1");
+        Parameters(operation).Select(p => String(p["name"])).Should().BeEquivalentTo("id", "version");
+        ((JsonArray)operation["x-postman-variants"]!).Count.Should().Be(2);
+    }
+
+    [Test]
     public async ValueTask Equivalent_path_templates_merge_without_duplicate_paths(CancellationToken cancellationToken)
     {
         JsonObject document = await Convert(Collection("""

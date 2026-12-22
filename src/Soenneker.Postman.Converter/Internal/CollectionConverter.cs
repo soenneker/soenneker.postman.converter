@@ -12,8 +12,8 @@ namespace Soenneker.Postman.Converter.Internal;
 // Each conversion owns its state; the public facade reads the result into the OpenAPI object model.
 internal sealed partial class CollectionConverter(PostmanConversionOptions options, CancellationToken cancellationToken)
 {
-    private static readonly Regex Variables = new(@"\{\{\s*([^{}]+?)\s*\}\}", RegexOptions.Compiled);
-    private static readonly Regex Templates = new(@"\{([^{}]+)\}", RegexOptions.Compiled);
+    private static readonly Regex Variables = new(@"\{\{[^{}]+\}\}", RegexOptions.Compiled);
+    private static readonly Regex Templates = new(@"\{[^{}]+\}", RegexOptions.Compiled);
     private readonly JsonObject _paths = new();
     private readonly JsonObject _schemes = new();
     private readonly JsonArray _tags = [];
@@ -122,11 +122,13 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
         if (canonicalPath != null && canonicalPath != path)
         {
             parameterNames = new Dictionary<string, string>(StringComparer.Ordinal);
-            Match canonical = Templates.Match(canonicalPath);
-            for (Match original = Templates.Match(path); original.Success; original = original.NextMatch())
+            var canonical = Templates.EnumerateMatches(canonicalPath);
+            foreach (ValueMatch original in Templates.EnumerateMatches(path))
             {
-                parameterNames[canonical.Groups[1].Value] = original.Groups[1].Value;
-                canonical = canonical.NextMatch();
+                string key = canonical.MoveNext()
+                    ? canonicalPath.Substring(canonical.Current.Index + 1, canonical.Current.Length - 2)
+                    : string.Empty;
+                parameterNames[key] = path.Substring(original.Index + 1, original.Length - 2);
             }
             path = canonicalPath;
             Warn(operation, "Equivalent path templates were combined; original variable names remain in x-postman-variants.");
