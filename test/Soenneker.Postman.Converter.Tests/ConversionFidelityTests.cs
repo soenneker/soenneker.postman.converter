@@ -32,6 +32,21 @@ public sealed class ConversionFidelityTests : HostedUnitTest
     }
 
     [Test]
+    public async ValueTask Operation_ids_respect_explicit_suffixes_and_unicode(CancellationToken cancellationToken)
+    {
+        string[] names = ["Read", "Read2", "Read", "Read4", "Read", "Read", "7 déjà vu", "---"];
+        string[] expected = ["Read", "Read2", "Read3", "Read4", "Read5", "Read6", "operation7DéjàVu", "operation"];
+        string items = string.Join(",", names.Select((name, i) => new JsonObject
+        {
+            ["name"] = name,
+            ["request"] = new JsonObject { ["url"] = $"https://example.com/item{i}" }
+        }.ToJsonString()));
+        JsonObject document = await Convert(Collection(items), cancellationToken);
+        for (int i = 0; i < names.Length; i++)
+            String(Operation(document, $"/item{i}")["operationId"]).Should().Be(expected[i]);
+    }
+
+    [Test]
     public async ValueTask LinkedIn_collection_preserves_every_source_request_and_describes_its_limitations(CancellationToken cancellationToken)
     {
         string source = await _fileUtil.Read(Path.Combine(AppContext.BaseDirectory, "Fixtures", "linkedin-campaign-management.postman.json"), cancellationToken: cancellationToken);

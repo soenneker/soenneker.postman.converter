@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using Soenneker.Utils.PooledStringBuilders;
@@ -397,12 +398,28 @@ internal sealed partial class CollectionConverter
         return new JsonObject { ["anyOf"] = choices };
     }
 
+    private static readonly SearchValues<char> _exampleCharacters =
+        SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-");
+
+    private static string ExampleKey(string? name)
+    {
+        if (string.IsNullOrEmpty(name))
+            return "example1";
+        if (!name.AsSpan().ContainsAnyExcept(_exampleCharacters))
+            return name;
+
+        return string.Create(name.Length, name, static (target, source) =>
+        {
+            for (int i = 0; i < source.Length; i++)
+                target[i] = _exampleCharacters.Contains(source[i]) ? source[i] : '_';
+        });
+    }
+
     private static void AddExample(JsonObject target, JsonNode? value, string? name = null)
     {
         if (target["examples"] is not JsonObject examples)
             target["examples"] = examples = new JsonObject();
-        string key = name == null ? "example1" : System.Text.RegularExpressions.Regex.Replace(name, @"[^a-zA-Z0-9._-]", "_");
-        if (key.Length == 0) key = "example1";
+        string key = ExampleKey(name);
         string candidate = key;
         for (int i = 2; examples.ContainsKey(candidate); i++) candidate = key + "_" + i;
         var example = new JsonObject { ["value"] = value?.Parent == null ? value : value.DeepClone() };

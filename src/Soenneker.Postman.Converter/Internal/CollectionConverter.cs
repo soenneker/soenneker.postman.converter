@@ -18,11 +18,12 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
     private readonly JsonObject _schemes = new();
     private readonly JsonArray _tags = [];
     private readonly JsonArray _warnings = [];
-    private readonly HashSet<string> _warningMessages = new(StringComparer.Ordinal);
+    private HashSet<string>? _warningMessages;
     private readonly JsonArray _unmappedRequests = [];
     private readonly HashSet<string> _operationIds = new(StringComparer.Ordinal);
+    private Dictionary<string, int>? _nextOperationSuffix;
     private readonly Dictionary<string, string> _canonicalPaths = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _tagNames = new(StringComparer.Ordinal);
+    private HashSet<string>? _tagNames;
     private readonly Dictionary<string, string?> _variableOverrides = new(options.Variables, StringComparer.Ordinal);
 
     internal JsonObject Convert(string json)
@@ -88,7 +89,18 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
     private void AddOperation(JsonObject item, JsonObject request, Dictionary<string, Variable> variables, JsonObject? auth, List<string> folders,
         string? folderDescription)
     {
-        string method = (Text(request["method"]) ?? "GET").Trim().ToLowerInvariant();
+        string method = (Text(request["method"]) ?? "GET").Trim() switch
+        {
+            "GET" => "get",
+            "POST" => "post",
+            "PUT" => "put",
+            "DELETE" => "delete",
+            "PATCH" => "patch",
+            "HEAD" => "head",
+            "OPTIONS" => "options",
+            "TRACE" => "trace",
+            string other => other.ToLowerInvariant()
+        };
         if (method is not ("get" or "post" or "put" or "patch" or "delete" or "head" or "options" or "trace"))
             throw new InvalidOperationException($"Postman request uses unsupported HTTP method '{method.ToUpperInvariant()}'.");
         string name = Text(item["name"]) ?? method;
@@ -143,7 +155,7 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
         if (folders.Count > 0)
         {
             string tag = string.Join(" / ", folders);
-            if (_tagNames.Add(tag))
+            if ((_tagNames ??= new(StringComparer.Ordinal)).Add(tag))
             {
                 var tagObject = new JsonObject { ["name"] = tag };
                 if (folderDescription != null)
@@ -240,7 +252,7 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
         string contextual = operation == null ? message : $"{Text(operation["summary"])}: {message}";
         if (options.FailOnWarnings)
             throw new InvalidOperationException(contextual);
-        if (_warningMessages.Add(contextual))
+        if ((_warningMessages ??= new(StringComparer.Ordinal)).Add(contextual))
             _warnings.Add((JsonNode?)contextual);
         if (operation != null)
         {
@@ -261,13 +273,64 @@ internal sealed partial class CollectionConverter(PostmanConversionOptions optio
 
     private string UniqueIdentifier(string name)
     {
-        string candidate = Regex.Replace(name, @"[^\p{L}\p{Nd}]+(.)?", match => match.Groups[1].Value.ToUpperInvariant());
-        if (candidate.Length == 0 || char.IsDigit(candidate[0]))
-            candidate = "operation" + candidate;
-        string unique = candidate;
-        for (int i = 2; !_operationIds.Add(unique); i++)
-            unique = candidate + i;
+        string candidate = OperationName(name);
+        if (_operationIds.Add(candidate))
+            return candidate;
+
+        int suffix = _nextOperationSuffix?.GetValueOrDefault(candidate, 2) ?? 2;
+        string unique;
+        do
+        {
+            unique = candidate + suffix++;
+        } while (!_operationIds.Add(unique));
+
+        // Explicit names can occupy suffixes too. Skip only suffixes already checked.
+        if (suffix > 3)
+            (_nextOperationSuffix ??= new(StringComparer.Ordinal))[candidate] = suffix;
         return unique;
+    }
+
+    private static string OperationName(string name)
+    {
+        int length = 0;
+        bool needsPrefix = true;
+        foreach (char c in name)
+        {
+            if (!char.IsLetterOrDigit(c))
+                continue;
+            if (length == 0)
+                needsPrefix = char.IsDigit(c);
+            length++;
+        }
+
+        const string prefix = "operation";
+        if (length == 0)
+            return prefix;
+        if (length == name.Length)
+            return needsPrefix ? prefix + name : name;
+
+        return string.Create(length + (needsPrefix ? prefix.Length : 0), (name, needsPrefix), static (target, state) =>
+        {
+            int index = 0;
+            if (state.needsPrefix)
+            {
+                prefix.CopyTo(target);
+                index = prefix.Length;
+            }
+
+            bool capitalize = false;
+            foreach (char c in state.name)
+            {
+                if (!char.IsLetterOrDigit(c))
+                {
+                    capitalize = true;
+                    continue;
+                }
+
+                target[index++] = capitalize ? char.ToUpperInvariant(c) : c;
+                capitalize = false;
+            }
+        });
     }
 
     private static string? Text(JsonNode? node) => node is JsonValue value ? value.ToString() : null;
