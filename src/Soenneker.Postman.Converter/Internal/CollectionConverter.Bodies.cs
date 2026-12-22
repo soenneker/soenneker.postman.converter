@@ -204,13 +204,13 @@ internal sealed partial class CollectionConverter
             if (inference != null)
                 response["x-postman-response-inference"] = inference;
             var headers = new JsonObject();
-            foreach (JsonObject header in Headers(example["header"]))
+            foreach ((string? key, string? rawValue, JsonObject? header) in Headers(example["header"]))
             {
-                if (Text(header["key"]) is not { Length: > 0 } key || key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+                if (string.IsNullOrEmpty(key) || key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
                     continue;
                 var responseHeader = new JsonObject { ["schema"] = new JsonObject { ["type"] = "string" } };
-                SetDescription(responseHeader, header["description"]);
-                AddExample(responseHeader, JsonValue.Create(Text(header["value"]) ?? ""));
+                SetDescription(responseHeader, header?["description"]);
+                AddExample(responseHeader, JsonValue.Create(rawValue ?? Text(header?["value"]) ?? ""));
                 string existingKey = HeaderKey(headers, key);
                 if (headers[existingKey] is JsonObject existingHeader)
                     MergeExamples(existingHeader, responseHeader);

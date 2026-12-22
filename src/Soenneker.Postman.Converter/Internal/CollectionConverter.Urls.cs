@@ -156,14 +156,13 @@ internal sealed partial class CollectionConverter
         else
             AddRawQuery(parameters, variables, url == null ? Text(request["url"]) : Text(url["raw"]));
 
-        foreach (JsonObject header in Headers(request["header"]))
+        foreach ((string? key, string? rawValue, JsonObject? header) in Headers(request["header"]))
         {
-            string? key = Text(header["key"]);
             if (string.IsNullOrWhiteSpace(key) || key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) ||
                 key.Equals("Accept", StringComparison.OrdinalIgnoreCase) || key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ||
                 key.Equals("Host", StringComparison.OrdinalIgnoreCase))
                 continue;
-            string value = Text(header["value"]) ?? "";
+            string value = rawValue ?? Text(header?["value"]) ?? "";
             if (key.Equals("Cookie", StringComparison.OrdinalIgnoreCase))
             {
                 foreach (Range range in value.AsSpan().Split(';'))
@@ -174,13 +173,13 @@ internal sealed partial class CollectionConverter
 
                     int separator = cookie.IndexOf('=');
                     string name = (separator < 0 ? cookie : cookie[..separator]).ToString();
-                    var parameter = StringParameter(name, "cookie", Description(header["description"]));
+                    var parameter = StringParameter(name, "cookie", Description(header?["description"]));
                     AddExample(parameter, JsonValue.Create(separator < 0 ? "" : cookie[(separator + 1)..].ToString()));
                     AddWireParameter(parameters, parameter, repeated: false);
                 }
                 continue;
             }
-            var headerParameter = StringParameter(key, "header", Description(header["description"]));
+            var headerParameter = StringParameter(key, "header", Description(header?["description"]));
             AddExample(headerParameter, JsonValue.Create(value));
             AddWireParameter(parameters, headerParameter, repeated: true);
         }
@@ -260,15 +259,8 @@ internal sealed partial class CollectionConverter
     private static string DecodeQuery(ReadOnlySpan<char> value) =>
         value.Contains('+') ? Uri.UnescapeDataString(value.ToString().Replace('+', ' ')) : Uri.UnescapeDataString(value);
 
-    private static IEnumerable<JsonObject> Headers(JsonNode? node)
-    {
-        if (node is JsonArray array)
-            return array.OfType<JsonObject>().Where(value => !Disabled(value));
-        if (Text(node) is not { } raw)
-            return [];
-        return raw.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => line.Split(':', 2)).Where(parts => parts.Length == 2)
-            .Select(parts => new JsonObject { ["key"] = parts[0].Trim(), ["value"] = parts[1].Trim() });
-    }
+    private static HeaderEnumerator Headers(JsonNode? node) => new(node);
+
     private static string? HeaderValue(JsonNode? headers, string name)
     {
         if (headers is JsonArray array)
