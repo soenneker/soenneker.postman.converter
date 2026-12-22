@@ -341,7 +341,27 @@ internal sealed partial class CollectionConverter
     }
 
     private static string DecodeQuery(ReadOnlySpan<char> value) =>
-        value.Contains('+') ? Uri.UnescapeDataString(value.ToString().Replace('+', ' ')) : Uri.UnescapeDataString(value);
+        value.Contains('+') ? DecodeQueryWithSpaces(value) : Uri.UnescapeDataString(value);
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    private static string DecodeQueryWithSpaces(ReadOnlySpan<char> value)
+    {
+        // Replace only literal plus signs before decoding percent escapes such as %2B.
+        if (!value.Contains('%'))
+            return ReplacePlus(value);
+
+        if (value.Length <= 256)
+        {
+            Span<char> normalized = stackalloc char[value.Length];
+            value.Replace(normalized, '+', ' ');
+            return Uri.UnescapeDataString(normalized);
+        }
+
+        return Uri.UnescapeDataString(ReplacePlus(value));
+    }
+
+    private static string ReplacePlus(ReadOnlySpan<char> value) =>
+        string.Create(value.Length, value, static (destination, source) => source.Replace(destination, '+', ' '));
 
     private static HeaderEnumerator Headers(JsonNode? node) => new(node);
 

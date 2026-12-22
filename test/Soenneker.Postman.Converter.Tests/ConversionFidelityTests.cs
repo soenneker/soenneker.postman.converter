@@ -63,7 +63,7 @@ public sealed class ConversionFidelityTests : HostedUnitTest
     public async ValueTask Raw_urls_preserve_encoded_compound_paths_ports_query_values_and_repeated_parameters(CancellationToken cancellationToken)
     {
         JsonObject document = await Convert(Collection("""
-            {"name":"Compound","request":{"url":"https://api.example.com:8443/v1/(account:urn%3Ali%3A{{account}},user:{{user}})?q=search&ids=001&ids=002&filter=a%2Bb+c#ignored"}}
+            {"name":"Compound","request":{"url":"https://api.example.com:8443/v1/(account:urn%3Ali%3A{{account}},user:{{user}})?q=search&ids=001&ids=002&filter=a%2Bb+c&full+name=Jane+Doe#ignored"}}
             """), cancellationToken);
         JsonObject operation = Operation(document, "/v1/(account:urn%3Ali%3A{account},user:{user})");
         String(operation["servers"]![0]!["url"]).Should().Be("https://api.example.com:8443");
@@ -72,6 +72,7 @@ public sealed class ConversionFidelityTests : HostedUnitTest
         (ids["explode"]?.GetValue<bool>() ?? true).Should().BeTrue();
         ids["examples"]!["example1"]!["value"]!.ToJsonString().Should().Be("[\"001\",\"002\"]");
         String(Parameter(operation, "filter")["examples"]!["example1"]!["value"]).Should().Be("a+b c");
+        String(Parameter(operation, "full name")["examples"]!["example1"]!["value"]).Should().Be("Jane Doe");
     }
 
     [Test]
