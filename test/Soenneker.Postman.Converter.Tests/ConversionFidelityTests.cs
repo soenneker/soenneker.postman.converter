@@ -591,7 +591,7 @@ public sealed class ConversionFidelityTests : HostedUnitTest
         parsed.Diagnostic!.Errors.Should().BeEmpty();
         if (Environment.GetEnvironmentVariable("POSTMAN_CONVERTER_VALIDATION_DIR") is { Length: > 0 } outputDirectory)
         {
-            Directory.CreateDirectory(outputDirectory);
+            await _fileUtil.CreateDirectory(outputDirectory, cancellationToken: cancellationToken);
             string hash = System.Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
             await _fileUtil.Write(Path.Combine(outputDirectory, hash + ".json"), json, cancellationToken: cancellationToken);
         }
